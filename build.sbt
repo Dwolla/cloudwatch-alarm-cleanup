@@ -42,7 +42,7 @@ lazy val checkOpenTelemetryVersions =
 
 lazy val root = project
   .in(file("."))
-  .aggregate(feralLambdaOtel4s, core, app)
+  .aggregate(feralLambdaOtel4s, core, awsSpecSuppressions, app)
   .settings(
     name := "cloudwatch-alarm-cleanup-root",
     publish / skip := true,
@@ -88,6 +88,18 @@ lazy val core = project
     ),
   )
 
+// Smithy validation suppressions for the published AWS specs, which Smithy4s validates by themselves before it reads
+// this repo's models; see the model file for what is suppressed and why.
+lazy val awsSpecSuppressions = project
+  .in(file("aws-spec-suppressions"))
+  .settings(
+    name := "aws-spec-suppressions",
+    publish / skip := true,
+    // Smithy4s reads models only from jars.
+    exportJars := true,
+    Compile / packageDoc / mappings := Seq(),
+  )
+
 lazy val app = project
   .in(file("app"))
   .enablePlugins(JavaAppPackaging, Smithy4sCodegenPlugin)
@@ -97,7 +109,7 @@ lazy val app = project
     com.typesafe.sbt.packager.archetypes.scripts.BashStartScriptPlugin,
     com.typesafe.sbt.packager.archetypes.scripts.BatStartScriptPlugin
   )
-  .dependsOn(feralLambdaOtel4s, core % "compile->compile;test->test")
+  .dependsOn(feralLambdaOtel4s, awsSpecSuppressions, core % "compile->compile;test->test")
   .settings(
     name := "cloudwatch-alarm-cleanup",
     maintainer := "Dwolla Engineering",
@@ -107,8 +119,7 @@ lazy val app = project
     Compile / packageDoc / mappings := Seq(),
     // Generated code is not ours to fix; keep fatal warnings for everything else.
     scalacOptions += "-Wconf:src=.*/src_managed/.*:s",
-    // cats-tagless's `Derive` (behind `derives AnyValueAspect`) is @experimental in its entirety.
-    scalacOptions += "-experimental",
+    smithy4sAwsSpecs ++= Seq(AWS.cloudwatch, AWS.ec2),
     // The OTel SDK reads the standard OTEL_* variables; HandlerSuite starts one, so the forked test JVM switches its
     // exporters off the way the CDK stack does for the Lambda.
     Test / fork := true,
