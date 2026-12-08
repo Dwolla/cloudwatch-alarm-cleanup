@@ -80,6 +80,7 @@ lazy val core = project
       "org.typelevel" %% "cats-core" % catsVersion,
       "io.circe" %% "circe-core" % circeVersion,
       "io.circe" %% "circe-parser" % circeVersion,
+      "io.circe" %% "circe-literal" % circeVersion % Test,
       "org.scalameta" %% "munit" % munitVersion % Test,
       "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test,
       "org.scalacheck" %% "scalacheck" % scalacheckVersion % Test,
