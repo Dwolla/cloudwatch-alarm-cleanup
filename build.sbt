@@ -1,119 +1,198 @@
+val Scala3 = "3.10.0"
+
 ThisBuild / organization := "com.dwolla"
-ThisBuild / description := "AWS Lambda function that listens for AutoScaling lifecycle events and removes CloudWatch alarms for instances that are terminated"
-ThisBuild / homepage := Option(url("https://github.com/Dwolla/cloudwatch-alert-cleanup"))
-ThisBuild / licenses += ("MIT", url("http://opensource.org/licenses/MIT"))
-ThisBuild / developers := List(
-    Developer(
-      "bpholt",
-      "Brian Holt",
-      "bholt+github@dwolla.com",
-      url("https://dwolla.com")
-    ),
-  )
-ThisBuild / scalaVersion := "2.13.8"
-ThisBuild / startYear := Option(2018)
-ThisBuild / scalaJSLinkerConfig ~= { _.withESFeatures(_.withESVersion(org.scalajs.linker.interface.ESVersion.ES5_1)) }
-
-ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("8"), JavaSpec.temurin("11"))
-ThisBuild / githubWorkflowTargetTags ++= Seq("v*")
-ThisBuild / githubWorkflowEnv ++= Map("NODE_OPTIONS" -> "--openssl-legacy-provider")
-ThisBuild / githubWorkflowBuild := Seq(WorkflowStep.Sbt(List("test", "package")))
+ThisBuild / scalaVersion := Scala3
+// The Lambda runs on Java 25, and CI builds on a Java 25 agent.
+ThisBuild / tlJdkRelease := Some(25)
+ThisBuild / tlFatalWarnings := true
+ThisBuild / licenses := Seq(License.MIT)
+ThisBuild / startYear := Some(2018)
+ThisBuild / homepage := Some(url("https://github.com/Dwolla/cloudwatch-alarm-cleanup"))
+ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("25"))
+ThisBuild / githubWorkflowBuild := Seq(WorkflowStep.Sbt(List("scalafmtCheckAll", "test", "app/Universal/packageBin")))
 ThisBuild / githubWorkflowPublishTargetBranches := Nil
-ThisBuild / githubWorkflowPublish := Nil
+ThisBuild / mergifyStewardConfig ~= { _.map(_.withAuthor("dwolla-oss-scala-steward[bot]")) }
 
-lazy val V = new {
-  val shapeless = "2.3.9"
-}
+val feralVersion = "0.3.1"
+val munitVersion = "1.3.6"
+val munitScalacheckVersion = "1.3.1"
+val munitCatsEffectVersion = "2.2.1"
+val scalacheckVersion = "1.20.0"
+val catsVersion = "2.13.0"
+val circeVersion = "0.14.17"
+val catsEffectVersion = "3.7.1"
+val catsMtlVersion = "1.7.0"
+val http4sVersion = "0.23.38"
+val otel4sVersion = "1.2.0"
+val openTelemetryJavaVersion = "1.68.0"
+// The vendored feral tests assert the faas and messaging attribute names the vendored code emits, which are the
+// otel4s 1.1.0 semconv names; semconv 1.2.0 renames them (e.g. faas.invocation_id to faas.invocation.id).
+val otel4sSemconvTestVersion = "1.1.0"
+val otel4sSdkTestkitVersion = "0.19.5"
+val log4catsVersion = "2.8.0"
+val natchezTaglessVersion = "0.2.7"
+val natchezSmithy4sVersion = "0.1.4"
+val dwollaOtelVersion = "0.2.11"
+val lambdaLog4j2Version = "1.6.5"
+val log4jVersion = "2.26.1"
+val javaTimeLiteralsVersion = "1.1.1"
 
-lazy val `aws-types` = project.in(file("aws-types"))
-  .enablePlugins(JSDependenciesPlugin)
-  .enablePlugins(ScalaJSBundlerPlugin)
+lazy val checkOpenTelemetryVersions =
+  taskKey[Unit]("Fails when the stable io.opentelemetry artifacts on the runtime classpath resolve to mixed versions")
+
+lazy val root = project
+  .in(file("."))
+  .aggregate(feralLambdaOtel4s, core, app)
   .settings(
+    name := "cloudwatch-alarm-cleanup-root",
+    publish / skip := true,
+  )
+
+// Vendored from an unreleased feral pull request; see NOTICE.
+lazy val feralLambdaOtel4s = project
+  .in(file("feral-lambda-otel4s"))
+  .enablePlugins(BuildInfoPlugin)
+  .settings(
+    name := "feral-lambda-otel4s",
+    buildInfoPackage := "feral.lambda.otel4s",
+    buildInfoKeys := Seq[BuildInfoKey](version),
+    // Nothing publishes this module's Scaladoc, and generating it warns about the classpath.
+    Compile / packageDoc / mappings := Seq(),
     libraryDependencies ++= Seq(
-      "com.chuusai" %%% "shapeless" % V.shapeless,
-    ),
-    scalacOptions ~= { _.filterNot(Set(
-      "-Wdead-code",
-      "-Wunused:implicits",
-      "-Wunused:explicits",
-      "-Wunused:imports",
-      "-Wunused:locals",
-      "-Wunused:params",
-      "-Wunused:patvars",
-      "-Wunused:privates",
-      "-Wvalue-discard",
-    ).contains) },
-    (Compile / npmDependencies) ++= Seq(
-      "aws-xray-sdk-core" -> "1.2.0",
+      "org.typelevel" %% "feral-lambda" % feralVersion,
+      "org.typelevel" %% "otel4s-core-trace" % otel4sVersion,
+      "org.typelevel" %% "otel4s-sdk-trace-testkit" % otel4sSdkTestkitVersion % Test,
+      "org.typelevel" %% "otel4s-semconv-experimental" % otel4sSemconvTestVersion % Test,
+      "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCatsEffectVersion % Test,
     ),
   )
 
-lazy val `cloudwatch-alarm-cleanup` = project.in(file("core"))
-  .enablePlugins(JSDependenciesPlugin)
-  .enablePlugins(ScalaJSBundlerPlugin)
+// The cleanup's pure model and decisions. It declares only cats-core and circe, so the compiler rejects HTTP,
+// telemetry, and AWS client code here.
+lazy val core = project
+  .in(file("core"))
   .settings(
-    addCompilerPlugin("com.olegpy" %% "better-monadic-for" % "0.3.1"),
-    libraryDependencies ++= {
-      Seq(
-        "co.fs2" %%% "fs2-core" % "2.5.11",
-        "com.chuusai" %%% "shapeless" % V.shapeless,
-        "com.dwolla" %%% "fs2-aws-lambda-io-app" % "2.0.0-M16",
-        "org.scala-js" %%% "scala-js-macrotask-executor" % "1.0.0",
-        "org.scala-js" %%% "scalajs-java-securerandom" % "1.0.0",
-      ) ++
-      Seq(
-        "org.scalatest" %%% "scalatest" % "3.2.12",
-        "com.dwolla" %%% "testutils-scalatest-fs2" % "2.0.0-M6",
-      ).map(_ % Test)
-    },
-    (Compile / npmDevDependencies) ++= Seq(
-      "serverless" -> "~3.40.0",
+    name := "cloudwatch-alarm-cleanup-core",
+    // Nothing publishes this module's Scaladoc, and generating it warns about the classpath.
+    Compile / packageDoc / mappings := Seq(),
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-core" % catsVersion,
+      "io.circe" %% "circe-core" % circeVersion,
+      "io.circe" %% "circe-parser" % circeVersion,
+      "org.scalameta" %% "munit" % munitVersion % Test,
+      "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test,
+      "org.scalacheck" %% "scalacheck" % scalacheckVersion % Test,
+      "dev.holt" %% "java-time-literals" % javaTimeLiteralsVersion % Test,
     ),
-    jsDependencies ++= Seq(
-      "org.webjars.npm" % "aws-sdk" % "2.1109.0" / "aws-sdk.js" minified "aws-sdk.min.js" commonJSName "AWS",
-    ).map(_ % Test),
-    webpackConfigFile := Some(baseDirectory.value / "webpack-config.js"),
-    webpackResources := webpackResources.value +++ PathFinder(baseDirectory.value / "serverless.yml"),
-    artifactPath := target.value / "awslambda.zip",
-    applicationBundles := (Compile / fullOptJS / webpack).value
-      .filter(_.metadata.get(BundlerFileTypeAttr).exists(_ == BundlerFileType.ApplicationBundle))
-      .map(_.data),
-    Compile / Keys.`package` := {
-      val zipFile = artifactPath.value
-      val inputs = applicationBundles.value.map(f => f -> f.name)
-
-      IO.zip(inputs, zipFile, None)
-
-      zipFile
-    }
   )
-  .dependsOn(`aws-types`)
 
-lazy val `cloudwatch-alert-cleanup-root` = project.in(file("."))
-  .settings(publish / skip := true)
-  .aggregate(`cloudwatch-alarm-cleanup`, `aws-types`)
-
-lazy val serverlessDeployCommand = settingKey[String]("serverless command to deploy the application")
-serverlessDeployCommand := "serverless deploy --verbose"
-
-lazy val deploy = taskKey[Int]("deploy to AWS")
-deploy := Def.task {
-  val _ = (`cloudwatch-alarm-cleanup` / Compile / Keys.`package`).value
-
-  import scala.sys.process._
-
-  val cmd = serverlessDeployCommand.value
-  val webpackWorkingFolder = (`cloudwatch-alarm-cleanup` / Compile / npmUpdate / crossTarget).value
-  val nodeModulesBin = webpackWorkingFolder / "node_modules" / ".bin"
-  val bundleName = (`cloudwatch-alarm-cleanup` / applicationBundles).value.map(_.name.split('.').head).head
-
-  Process(
-    s"$nodeModulesBin/$cmd",
-    Option((`cloudwatch-alert-cleanup-root` / baseDirectory).value),
-    "SERVICE_NAME" -> (`cloudwatch-alarm-cleanup` / normalizedName).value,
-    "ARTIFACT_PATH" -> (`cloudwatch-alarm-cleanup` / artifactPath).value.toString,
-    "BUNDLE_NAME" -> bundleName,
-  ).!
-}.value
-
-lazy val applicationBundles = taskKey[Seq[File]]("webpack bundled application library")
+lazy val app = project
+  .in(file("app"))
+  .enablePlugins(JavaAppPackaging, Smithy4sCodegenPlugin)
+  // A Lambda zip has a handler class, not a main class, so there is no start script to generate; without these the
+  // packager warns "no main class" for each script type.
+  .disablePlugins(
+    com.typesafe.sbt.packager.archetypes.scripts.BashStartScriptPlugin,
+    com.typesafe.sbt.packager.archetypes.scripts.BatStartScriptPlugin
+  )
+  .dependsOn(feralLambdaOtel4s, core % "compile->compile;test->test")
+  .settings(
+    name := "cloudwatch-alarm-cleanup",
+    maintainer := "Dwolla Engineering",
+    topLevelDirectory := None,
+    Universal / packageName := "cloudwatch-alarm-cleanup",
+    // Nothing publishes the app's Scaladoc.
+    Compile / packageDoc / mappings := Seq(),
+    // Generated code is not ours to fix; keep fatal warnings for everything else.
+    scalacOptions += "-Wconf:src=.*/src_managed/.*:s",
+    // cats-tagless's `Derive` (behind `derives AnyValueAspect`) is @experimental in its entirety.
+    scalacOptions += "-experimental",
+    // The OTel SDK reads the standard OTEL_* variables; HandlerSuite starts one, so the forked test JVM switches its
+    // exporters off the way the CDK stack does for the Lambda.
+    Test / fork := true,
+    // otel4s's IOLocal context storage refuses to start without it; the Lambda sets it through JAVA_TOOL_OPTIONS.
+    Test / javaOptions += "-Dcats.effect.trackFiberContext=true",
+    Test / envVars ++= Map(
+      "OTEL_TRACES_EXPORTER" -> "none",
+      "OTEL_METRICS_EXPORTER" -> "none",
+      "OTEL_LOGS_EXPORTER" -> "none"
+    ),
+    // dwolla-otel4s-oteljava is built on otel4s 1.1.0; keep every otel4s artifact on one version.
+    dependencyOverrides ++= Seq(
+      "otel4s-core",
+      "otel4s-core-logs",
+      "otel4s-oteljava",
+      "otel4s-oteljava-logs",
+      "otel4s-oteljava-metrics",
+      "otel4s-oteljava-trace"
+    )
+      .map(artifact => "org.typelevel" %% artifact % otel4sVersion),
+    // sbt 1 has no BOM import, and an SDK and exporters on different versions fail at export; pin them to one version.
+    dependencyOverrides ++= Seq(
+      "opentelemetry-api",
+      "opentelemetry-common",
+      "opentelemetry-context",
+      "opentelemetry-exporter-common",
+      "opentelemetry-exporter-otlp",
+      "opentelemetry-exporter-otlp-common",
+      "opentelemetry-exporter-sender-okhttp",
+      "opentelemetry-extension-trace-propagators",
+      "opentelemetry-sdk",
+      "opentelemetry-sdk-common",
+      "opentelemetry-sdk-extension-autoconfigure",
+      "opentelemetry-sdk-extension-autoconfigure-spi",
+      "opentelemetry-sdk-logs",
+      "opentelemetry-sdk-metrics",
+      "opentelemetry-sdk-trace"
+    )
+      .map(artifact => "io.opentelemetry" % artifact % openTelemetryJavaVersion),
+    // OpenTelemetry Java's stable artifacts are released together and only work at one version; -alpha artifacts
+    // version separately.
+    checkOpenTelemetryVersions := {
+      val stableOpenTelemetry = update.value
+        .configuration(Runtime)
+        .toVector
+        .flatMap(_.modules)
+        .filterNot(_.evicted)
+        .map(_.module)
+        .filter(module => module.organization == "io.opentelemetry" && !module.revision.contains("-alpha"))
+      if (stableOpenTelemetry.map(_.revision).distinct.size > 1)
+        throw new MessageOnlyException(
+          stableOpenTelemetry
+            .sortBy(_.name)
+            .map(module => s"  ${module.name} ${module.revision}")
+            .mkString("io.opentelemetry artifacts on the runtime classpath have mixed versions:\n", "\n", "")
+        )
+    },
+    Universal / packageBin := (Universal / packageBin).dependsOn(checkOpenTelemetryVersions).value,
+    libraryDependencies ++= Seq(
+      "io.circe" %% "circe-parser" % circeVersion,
+      "org.http4s" %% "http4s-ember-client" % http4sVersion,
+      "com.disneystreaming.smithy4s" %% "smithy4s-aws-http4s" % smithy4sVersion.value,
+      "org.typelevel" %% "cats-mtl" % catsMtlVersion,
+      "org.typelevel" %% "log4cats-core" % log4catsVersion,
+      "org.typelevel" %% "log4cats-slf4j" % log4catsVersion,
+      "com.dwolla" %% "dwolla-otel4s-oteljava" % dwollaOtelVersion,
+      "org.typelevel" %% "otel4s-oteljava-context-storage" % otel4sVersion,
+      // The Lambda runtime's log4j2 appender sends slf4j logging to CloudWatch.
+      "com.amazonaws" % "aws-lambda-java-log4j2" % lambdaLog4j2Version % Runtime,
+      "org.apache.logging.log4j" % "log4j-slf4j2-impl" % log4jVersion % Runtime,
+      // Renders the JSON format's events with the layout shipped in aws-lambda-java-log4j2.
+      "org.apache.logging.log4j" % "log4j-layout-template-json" % log4jVersion % Runtime,
+      "org.typelevel" %% "otel4s-core-trace" % otel4sVersion,
+      "org.typelevel" %% "otel4s-core-metrics" % otel4sVersion,
+      "com.dwolla" %% "otel4s-tagless" % natchezTaglessVersion,
+      "com.dwolla" %% "otel4s-tagless-metrics" % natchezTaglessVersion,
+      "com.dwolla" %% "otel4s-smithy4s" % natchezSmithy4sVersion,
+      "com.dwolla" %% "otel4s-smithy4s-metrics" % natchezSmithy4sVersion,
+      "org.typelevel" %% "log4cats-testing" % log4catsVersion % Test,
+      "org.typelevel" %% "otel4s-sdk-trace-testkit" % otel4sSdkTestkitVersion % Test,
+      "org.typelevel" %% "otel4s-sdk-metrics-testkit" % otel4sSdkTestkitVersion % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCatsEffectVersion % Test,
+      "org.typelevel" %% "cats-effect-testkit" % catsEffectVersion % Test,
+      "io.circe" %% "circe-literal" % circeVersion % Test,
+      "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test,
+      "org.scalacheck" %% "scalacheck" % scalacheckVersion % Test,
+    ),
+  )
