@@ -6,3 +6,14 @@ stages:
     filesToStash:
       - 'app/target/universal/**'
       - 'cdk/**'
+  deployProd:
+    nodeLabel: nvm-deployer
+    steps:
+      - |
+        . ${NVM_DIR}/nvm.sh --no-use
+        nvm install
+        cd cdk
+        npm ci
+        npm run build
+        npm test
+        npx cdk deploy -c deployment=production --require-approval never

@@ -57,3 +57,15 @@ jobs:
         run: sbt githubWorkflowCheck
 
       - run: sbt '++ ${{ matrix.scala }}' scalafmtCheckAll test app/Universal/packageBin
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+
+      - name: Test the CDK stack
+        working-directory: cdk
+        run: |
+          npm ci
+          npm test
+          npx tsc --noEmit

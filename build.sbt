@@ -9,7 +9,19 @@ ThisBuild / licenses := Seq(License.MIT)
 ThisBuild / startYear := Some(2018)
 ThisBuild / homepage := Some(url("https://github.com/Dwolla/cloudwatch-alarm-cleanup"))
 ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("25"))
-ThisBuild / githubWorkflowBuild := Seq(WorkflowStep.Sbt(List("scalafmtCheckAll", "test", "app/Universal/packageBin")))
+ThisBuild / githubWorkflowBuild := Seq(
+  WorkflowStep.Sbt(List("scalafmtCheckAll", "test", "app/Universal/packageBin")),
+  WorkflowStep.Use(
+    UseRef.Public("actions", "setup-node", "v6"),
+    name = Some("Set up Node"),
+    params = Map("node-version-file" -> ".nvmrc")
+  ),
+  WorkflowStep.Run(
+    List("npm ci", "npm test", "npx tsc --noEmit"),
+    name = Some("Test the CDK stack"),
+    workingDirectory = Some("cdk")
+  )
+)
 ThisBuild / githubWorkflowPublishTargetBranches := Nil
 ThisBuild / mergifyStewardConfig ~= { _.map(_.withAuthor("dwolla-oss-scala-steward[bot]")) }
 

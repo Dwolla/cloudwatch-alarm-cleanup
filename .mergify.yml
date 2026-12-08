@@ -21,6 +21,14 @@ pull_request_rules:
       add:
       - app
       remove: []
+- name: Label aws-spec-suppressions PRs
+  conditions:
+  - files~=^aws-spec-suppressions/
+  actions:
+    label:
+      add:
+      - aws-spec-suppressions
+      remove: []
 - name: Label core PRs
   conditions:
   - files~=^core/

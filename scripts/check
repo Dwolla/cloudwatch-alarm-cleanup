@@ -4,8 +4,7 @@
 #
 # Runs, in its own sbt session: formatting, every test, and the Lambda zip.
 #
-# The CDK stack's install, tests, and type check join this script when cdk/ is
-# added; that step is commented out below until then.
+# Also runs the CDK stack's install, tests, and type check.
 #
 # Prints one line per step and the test summary lines. Full output goes to
 # $CHECK_LOG_DIR (default: target/check-logs), named per step.
@@ -37,8 +36,8 @@ step() {
 step sbt-scala3 "$repo_root" sbt -batch scalafmtCheckAll test app/Universal/packageBin
 # The repo pins its Node version in .nvmrc (nvm finds it from cdk/); use it when nvm is
 # installed, otherwise trust the node on PATH (as CI images do).
-# step cdk "$repo_root/cdk" bash -c '
-#   nvm_sh=${NVM_DIR:-$HOME/.nvm}/nvm.sh
-#   if [ -s "$nvm_sh" ]; then . "$nvm_sh" && nvm use >/dev/null; fi
-#   node --version && npm ci && npm test && npx tsc --noEmit'
+step cdk "$repo_root/cdk" bash -c '
+  nvm_sh=${NVM_DIR:-$HOME/.nvm}/nvm.sh
+  if [ -s "$nvm_sh" ]; then . "$nvm_sh" && nvm use >/dev/null; fi
+  node --version && npm ci && npm test && npx tsc --noEmit'
 printf 'OK: all checks passed (logs in %s)\n' "$log_dir"
