@@ -1,0 +1,13 @@
+cloudwatch-alarm-cleanup
+Copyright Dwolla
+
+This product includes software developed by Typelevel and the feral contributors.
+
+feral-lambda-otel4s/ (the feral.lambda.otel4s package)
+  Source: https://github.com/alexcardell/feral, path lambda-otel4s/shared/src,
+          commit 1b1aa6746551bed1e9392f5a7e6499bf6aabc3d5
+  Origin: typelevel/feral pull request 459 ("lambda-otel4s"), not yet part of a feral release
+  Copyright 2021 Typelevel
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  The files are vendored unchanged. Only the build wiring (sbt-buildinfo, which supplies
+  feral.lambda.otel4s.BuildInfo) is ours.

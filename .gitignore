@@ -8,3 +8,5 @@ logs/
 node_modules/
 .serverless/
 .bsp/
+cdk/node_modules
+cdk/cdk.out

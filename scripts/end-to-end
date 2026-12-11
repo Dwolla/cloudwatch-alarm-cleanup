@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# end-to-end -- prove the deployed alarm-cleanup Lambda against real AWS in a sandbox account.
+#
+# When: before releasing a change to the Lambda, its permissions, or its CDK app. Use a sandbox account only: the
+#   deployed function sweeps every alarm in the account, so the script refuses to run if any alarm with an InstanceId
+#   dimension already exists.
+# What it does:
+#   0. Checks (always; alone with --check, which makes only read/describe/list calls and a local `cdk synth`):
+#      account and region; the subnets belong to the VPC, route 0.0.0.0/0 to a NAT gateway, and don't assign public
+#      IPs; the asset zip and cdk dependencies exist; no leftover stack, e2e- alarms, launch templates, Auto Scaling
+#      groups, or tagged instances; no alarm with an InstanceId dimension; the AMI parameter is readable; the CDK app
+#      synthesizes.
+#   1. Deploys the CDK app's e2e configuration (stack cloudwatch-alarm-cleanup-e2e).
+#   2. Orphan:      an alarm on a well-formed instance ID that doesn't exist; invoke the sweep; the alarm is gone and
+#                   its history shows a StateUpdate to OK.
+#   3. Termination: a one-instance Auto Scaling group; an alarm on its instance; scale the group to 0; the real
+#                   termination event removes the alarm, and its history shows a StateUpdate to OK.
+#   4. Stopped:     a standalone instance, stopped, with an alarm; invoke the sweep; the alarm survives.
+#   5. Teardown (always, on any exit): deletes the run's alarms, Auto Scaling group, instances, and launch template,
+#      destroys the stack, then asserts nothing is left. Anything it couldn't delete is reported and fails the run.
+# Output: one PASS/FAIL line per assertion and a final summary line. Exit 0 only if every assertion passed and
+#   teardown completed.
+# Usage:
+#   scripts/end-to-end --profile <aws profile> --vpc-id <vpc> --subnet-ids <subnet,subnet,...> [--check]
+#   The asset zip app/target/universal/cloudwatch-alarm-cleanup.zip is built here if missing (sbt -batch
+#   app/Universal/packageBin); --check requires it to exist. cdk/ needs `npm ci` done.
+# Cost: one t4g.nano or two at a time for about 15 minutes, and a Lambda; well under $1.
+# Duration: about 35 minutes, most of it teardown: AWS needs about 20 minutes to release a VPC-attached function's
+#   network interfaces before the stack's security group can be deleted.
+# Needs: aws CLI v2, jq, node (npx cdk), sbt (to build the zip), and credentials for the sandbox account.
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
+
+profile="" vpc_id="" subnet_ids="" check_only=false
+while (( $# > 0 )); do
+  case "$1" in
+    --profile) profile=${2:?--profile needs a value}; shift 2 ;;
+    --vpc-id) vpc_id=${2:?--vpc-id needs a value}; shift 2 ;;
+    --subnet-ids) subnet_ids=${2:?--subnet-ids needs a value}; shift 2 ;;
+    --check) check_only=true; shift ;;
+    -h|--help) usage ;;
+    *) echo "unknown argument: $1" >&2; usage 2 >&2 ;;
+  esac
+done
+[[ -n "$profile" && -n "$vpc_id" && -n "$subnet_ids" ]] \
+  || { echo "--profile, --vpc-id, and --subnet-ids are required" >&2; usage 2 >&2; }
+
+export AWS_PROFILE=$profile AWS_PAGER=""
+readonly STACK=cloudwatch-alarm-cleanup-e2e
+readonly NAMESPACE=E2E/AlarmCleanup
+readonly NONEXISTENT_INSTANCE=i-00000000000000000
+readonly INSTANCE_TYPE=t4g.nano
+readonly AMI_PARAMETER=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+readonly TERMINATION_TIMEOUT=600
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+readonly ZIP="$repo_root/app/target/universal/cloudwatch-alarm-cleanup.zip"
+run_id=$(date -u +%Y%m%dT%H%M%SZ)
+IFS=, read -ra subnets <<<"$subnet_ids"
+passes=0 failures=0
+
+log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
+pass() { passes=$((passes + 1)); echo "PASS $*"; }
+fail() { failures=$((failures + 1)); echo "FAIL $*"; }
+# assert <description> <command...>: PASS if the command succeeds, FAIL otherwise.
+assert() {
+  local description=$1; shift
+  if "$@"; then pass "$description"; else fail "$description"; fi
+}
+# poll <description> <timeout s> <interval s> <command...>: run the command until it succeeds or the timeout passes.
+poll() {
+  local description=$1 timeout=$2 interval=$3 start=$SECONDS
+  shift 3
+  while true; do
+    if "$@"; then log "${description}: done after $((SECONDS - start)) s"; return 0; fi
+    if (( SECONDS - start >= timeout )); then log "${description}: timed out after ${timeout} s"; return 1; fi
+    log "${description}: waiting ($((SECONDS - start)) s of ${timeout} s)"
+    sleep "$interval"
+  done
+}
+
+cdk_context=(-c deployment=e2e -c "vpcId=${vpc_id}" -c "subnetIds=${subnet_ids}")
+cdk() { (cd "$repo_root/cdk" && npx --no-install cdk "$@"); }
+
+# Existence probes distinguish "absent" (status 1) from "couldn't ask" (status 2): an AWS error, such as expired
+# credentials, must never read as "nothing there".
+stack_status() {
+  local err
+  if err=$(aws cloudformation describe-stacks --stack-name "$STACK" 2>&1 >/dev/null); then
+    return 0
+  elif [[ "$err" == *"does not exist"* ]]; then
+    return 1
+  fi
+  echo "$err" >&2
+  return 2
+}
+stack_absent() { local status=0; stack_status || status=$?; (( status == 1 )); }
+alarm_exists() {
+  local count
+  count=$(aws cloudwatch describe-alarms --alarm-names "$1" --query 'length(MetricAlarms)' --output text) || return 2
+  [[ "$count" == 1 ]]
+}
+alarm_gone() { local status=0; alarm_exists "$1" || status=$?; (( status == 1 )); }
+# empty_output <command...>: succeeds when the command succeeds and prints nothing; a failed command fails it.
+empty_output() { local out; out=$("$@") || return 2; [[ -z "$out" ]]; }
+alarms_with_prefix() { aws cloudwatch describe-alarms --alarm-name-prefix "$1" --query 'MetricAlarms[].AlarmName' --output text; }
+# CloudWatch keeps a deleted alarm's history for a while; the Lambda sets the alarm to OK before deleting it.
+alarm_history_has_ok() {
+  aws cloudwatch describe-alarm-history --alarm-name "$1" --history-item-type StateUpdate --output json \
+    | jq -e 'any(.AlarmHistoryItems[]; (try (.HistoryData | fromjson | .newState.stateValue) catch "") == "OK")' >/dev/null
+}
+tagged_instances() {
+  aws ec2 describe-instances \
+    --filters "Name=tag:e2e-run,Values=${1:-*}" \
+              "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
+    --query 'Reservations[].Instances[].InstanceId' --output text
+}
+asg_names() { aws autoscaling describe-auto-scaling-groups --query "AutoScalingGroups[?starts_with(AutoScalingGroupName, 'e2e-')].AutoScalingGroupName" --output text; }
+launch_template_names() { aws ec2 describe-launch-templates --filters "Name=launch-template-name,Values=e2e-*" --query 'LaunchTemplates[].LaunchTemplateName' --output text; }
+# Alarms that the deployed function would sweep: any metric alarm with an InstanceId dimension, plain or in a math query.
+instance_alarms() {
+  aws cloudwatch describe-alarms --output json | jq -r '
+    .MetricAlarms[]
+    | select(any(.Dimensions[]?; .Name == "InstanceId") or any(.Metrics[]?.MetricStat.Metric.Dimensions[]?; .Name == "InstanceId"))
+    | .AlarmName'
+}
+
+# ---- checks: read, describe, and list calls only; nothing below this section creates anything ----
+
+region=$(aws configure get region 2>/dev/null || true)
+region=${region:-${AWS_REGION:-${AWS_DEFAULT_REGION:-}}}
+[[ -n "$region" ]] || { echo "no region for profile ${profile}; set one in the profile or AWS_REGION" >&2; exit 1; }
+export AWS_REGION=$region
+account=$(aws sts get-caller-identity --query Account --output text) \
+  || { echo "credentials for profile ${profile} unavailable; log in and retry" >&2; exit 1; }
+log "account ${account}, region ${region}, run ${run_id}"
+pass "credentials work for account ${account} in ${region}"
+
+subnet_in_vpc() { [[ "$(aws ec2 describe-subnets --subnet-ids "$1" --query 'Subnets[0].VpcId' --output text 2>/dev/null)" == "$vpc_id" ]]; }
+subnet_keeps_private() { [[ "$(aws ec2 describe-subnets --subnet-ids "$1" --query 'Subnets[0].MapPublicIpOnLaunch' --output text 2>/dev/null)" == False ]]; }
+subnet_routes_to_nat() {
+  local routes
+  routes=$(aws ec2 describe-route-tables --filters "Name=association.subnet-id,Values=$1" --output json \
+    | jq '.RouteTables[0].Routes // empty')
+  if [[ -z "$routes" ]]; then # no explicit association: the VPC's main route table applies
+    routes=$(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=${vpc_id}" "Name=association.main,Values=true" --output json \
+      | jq '.RouteTables[0].Routes // []')
+  fi
+  jq -e 'any(.[]; .DestinationCidrBlock == "0.0.0.0/0" and .State == "active" and ((.NatGatewayId // "") | startswith("nat-")))' \
+    <<<"$routes" >/dev/null
+}
+for subnet in "${subnets[@]}"; do
+  assert "subnet ${subnet} is in ${vpc_id}" subnet_in_vpc "$subnet"
+  assert "subnet ${subnet} does not assign public IPs" subnet_keeps_private "$subnet"
+  assert "subnet ${subnet} routes 0.0.0.0/0 to a NAT gateway" subnet_routes_to_nat "$subnet"
+done
+
+assert "no leftover stack ${STACK}" stack_absent
+leftover=$(alarms_with_prefix e2e- | tr '\t' ' ')
+assert "no leftover e2e- alarms${leftover:+ (found: ${leftover})}" test -z "$leftover"
+leftover=$(launch_template_names | tr '\t' ' ')
+assert "no leftover e2e- launch templates${leftover:+ (found: ${leftover})}" test -z "$leftover"
+leftover=$(asg_names | tr '\t' ' ')
+assert "no leftover e2e- Auto Scaling groups${leftover:+ (found: ${leftover})}" test -z "$leftover"
+leftover=$(tagged_instances | tr '\t' ' ')
+assert "no leftover e2e- instances${leftover:+ (found: ${leftover})}" test -z "$leftover"
+existing=$(instance_alarms | tr '\n' ' ')
+assert "no existing alarm with an InstanceId dimension, which the deployed function would sweep${existing:+ (found: ${existing})}" \
+  test -z "$existing"
+
+nonexistent_instance_unknown() {
+  empty_output aws ec2 describe-instances --filters "Name=instance-id,Values=${NONEXISTENT_INSTANCE}" \
+    --query 'Reservations[].Instances[].InstanceId' --output text
+}
+assert "describe-instances returns nothing for ${NONEXISTENT_INSTANCE}" nonexistent_instance_unknown
+ami=$(aws ssm get-parameter --name "$AMI_PARAMETER" --query Parameter.Value --output text 2>/dev/null || true)
+assert "AMI parameter ${AMI_PARAMETER} resolves${ami:+ to ${ami}}" test -n "$ami"
+
+assert "cdk dependencies installed (run npm ci in cdk/)" test -d "$repo_root/cdk/node_modules"
+if $check_only; then
+  assert "asset zip exists at ${ZIP} (build: sbt -batch app/Universal/packageBin)" test -f "$ZIP"
+fi
+if [[ -f "$ZIP" && -d "$repo_root/cdk/node_modules" ]]; then
+  synth_dir=$(mktemp -d)
+  assert "cdk synth of the e2e deployment succeeds" \
+    cdk synth --quiet --output "$synth_dir" "${cdk_context[@]}" "$STACK"
+  rm -rf "$synth_dir"
+fi
+
+summary_and_exit() {
+  local status=$1
+  if (( failures > 0 )); then status=1; fi
+  if (( status == 0 )); then
+    echo "SUMMARY: ${passes} passed, 0 failed"
+  else
+    echo "SUMMARY: ${passes} passed, ${failures} failed (exit ${status})"
+  fi
+  exit "$status"
+}
+if $check_only; then
+  log "check only: nothing created"
+  summary_and_exit 0
+fi
+if (( failures > 0 )); then
+  echo "pre-flight checks failed; nothing created" >&2
+  summary_and_exit 1
+fi
+
+# ---- run: everything below creates things; teardown is armed before the first create ----
+
+armed=false teardown_failed=false log_group=""
+teardown_problem() { teardown_failed=true; fail "teardown: $*"; }
+
+run_asg_names() {
+  aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "e2e-${run_id}" \
+    --query 'AutoScalingGroups[].AutoScalingGroupName' --output text
+}
+asg_deleted() { empty_output run_asg_names; }
+log_group_gone() {
+  local count
+  count=$(aws logs describe-log-groups --log-group-name-prefix "$1" \
+    --query "length(logGroups[?logGroupName=='$1'])" --output text) || return 2
+  [[ "$count" == 0 ]]
+}
+
+delete_run_alarms() {
+  local found names
+  found=$(aws cloudwatch describe-alarms --alarm-name-prefix e2e- \
+    --query "MetricAlarms[?ends_with(AlarmName, '${run_id}')].AlarmName" --output text) || return 1
+  [[ -z "$found" ]] && return 0
+  read -ra names <<<"$found"
+  aws cloudwatch delete-alarms --alarm-names "${names[@]}"
+}
+
+teardown() {
+  local found ids stack_probe
+  log "teardown: deleting alarms"
+  delete_run_alarms || teardown_problem "could not delete this run's alarms"
+
+  found=$(run_asg_names) || { teardown_problem "could not look up Auto Scaling group e2e-${run_id}"; found=""; }
+  if [[ -n "$found" ]]; then
+    log "teardown: deleting Auto Scaling group e2e-${run_id}"
+    aws autoscaling delete-auto-scaling-group --auto-scaling-group-name "e2e-${run_id}" --force-delete \
+      || teardown_problem "could not delete Auto Scaling group e2e-${run_id}"
+    poll "Auto Scaling group e2e-${run_id} deleted" 600 15 asg_deleted \
+      || teardown_problem "Auto Scaling group e2e-${run_id} still exists"
+  fi
+
+  found=$(tagged_instances "$run_id") || { teardown_problem "could not look up instances tagged ${run_id}"; found=""; }
+  if [[ -n "$found" ]]; then
+    read -ra ids <<<"$found"
+    log "teardown: terminating instances ${ids[*]}"
+    aws ec2 terminate-instances --instance-ids "${ids[@]}" >/dev/null \
+      || teardown_problem "could not terminate instances ${ids[*]}"
+    aws ec2 wait instance-terminated --instance-ids "${ids[@]}" \
+      || teardown_problem "instances ${ids[*]} did not terminate"
+  fi
+
+  found=$(launch_template_names) || { teardown_problem "could not look up launch template e2e-${run_id}"; found=""; }
+  if [[ -n "$found" ]]; then
+    log "teardown: deleting launch template e2e-${run_id}"
+    aws ec2 delete-launch-template --launch-template-name "e2e-${run_id}" >/dev/null \
+      || teardown_problem "could not delete launch template e2e-${run_id}"
+  fi
+
+  stack_probe=0
+  stack_status || stack_probe=$?
+  case $stack_probe in
+    0) log "teardown: destroying stack ${STACK}"
+       cdk destroy --force "${cdk_context[@]}" "$STACK" || true ;;
+    1) ;;
+    *) teardown_problem "could not look up stack ${STACK}" ;;
+  esac
+
+  log "teardown: confirming nothing is left"
+  assert "teardown left no stack ${STACK}" stack_absent
+  assert "teardown left no e2e- alarms" empty_output alarms_with_prefix e2e-
+  assert "teardown left no e2e- launch templates" empty_output launch_template_names
+  assert "teardown left no e2e- Auto Scaling groups" empty_output asg_names
+  assert "teardown left no e2e- instances" empty_output tagged_instances
+  if [[ -n "$log_group" ]]; then
+    assert "teardown left no log group ${log_group}" log_group_gone "$log_group"
+  fi
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  set +e
+  if $armed; then teardown; fi
+  if $teardown_failed; then status=1; fi
+  summary_and_exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ ! -f "$ZIP" ]]; then
+  log "building the Lambda zip"
+  (cd "$repo_root" && sbt -batch app/Universal/packageBin)
+fi
+assert "asset zip exists at ${ZIP}" test -f "$ZIP"
+
+log "deploying ${STACK}"
+armed=true
+cdk deploy --require-approval never "${cdk_context[@]}" "$STACK"
+
+function_name=$(aws cloudformation describe-stack-resources --stack-name "$STACK" \
+  --query "StackResources[?ResourceType=='AWS::Lambda::Function'].PhysicalResourceId" --output text)
+[[ -n "$function_name" && "$function_name" != *$'\t'* ]] \
+  || { fail "stack ${STACK} has exactly one Lambda function (found: ${function_name:-none})"; exit 1; }
+pass "deployed function ${function_name}"
+# Learned before teardown destroys the stack, so teardown can confirm the stack's log group went with it.
+log_group=$(aws lambda get-function-configuration --function-name "$function_name" --query LoggingConfig.LogGroup --output text)
+
+# Sends the hourly-schedule event the Lambda accepts, synchronously. A function error fails the run with its log tail.
+invoke_sweep() {
+  local payload response meta function_error
+  payload=$(jq -nc --arg account "$account" --arg region "$region" --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{version: "0", id: "00000000-0000-0000-0000-000000000000", "detail-type": "Scheduled Event", source: "aws.events",
+      account: $account, time: $time, region: $region, resources: [], detail: {}}')
+  response=$(mktemp)
+  log "invoking the sweep"
+  # The CLI's default 60 s read timeout is under the function's 2 minute timeout, and it would retry a timed-out
+  # synchronous invoke into the function's reserved concurrency of 1; wait longer and never retry.
+  meta=$(AWS_MAX_ATTEMPTS=1 aws lambda invoke --cli-read-timeout 150 --function-name "$function_name" --invocation-type RequestResponse --log-type Tail \
+    --cli-binary-format raw-in-base64-out --payload "$payload" --output json "$response")
+  function_error=$(jq -r '.FunctionError // empty' <<<"$meta")
+  if [[ -n "$function_error" ]]; then
+    fail "sweep invocation returned FunctionError ${function_error}"
+    jq -r '.LogResult // empty' <<<"$meta" | base64 --decode >&2 || true
+    cat "$response" >&2
+    rm -f "$response"
+    exit 1
+  fi
+  rm -f "$response"
+  pass "sweep invocation succeeded"
+}
+
+put_alarm() { # name instance-id
+  aws cloudwatch put-metric-alarm --alarm-name "$1" --namespace "$NAMESPACE" --metric-name Probe \
+    --dimensions "Name=InstanceId,Value=$2" --statistic Average --period 60 --evaluation-periods 1 \
+    --threshold 1 --comparison-operator GreaterThanThreshold
+  aws cloudwatch set-alarm-state --alarm-name "$1" --state-value ALARM --state-reason "end-to-end test"
+}
+
+# History lags the state change a little; wait for it before judging.
+assert_history_has_ok() {
+  assert "alarm $1 history has a StateUpdate to OK" poll "history of $1" 120 10 alarm_history_has_ok "$1"
+}
+
+# 1. Orphan
+log "step orphan"
+orphan=e2e-orphan-${run_id}
+put_alarm "$orphan" "$NONEXISTENT_INSTANCE"
+assert "orphan alarm ${orphan} exists before the sweep" alarm_exists "$orphan"
+invoke_sweep
+assert "orphan alarm ${orphan} is gone after the sweep" poll "alarm ${orphan} gone" 60 5 alarm_gone "$orphan"
+assert_history_has_ok "$orphan"
+
+# 2. Termination
+log "step termination"
+aws ec2 create-launch-template --launch-template-name "e2e-${run_id}" --tag-specifications \
+  "ResourceType=launch-template,Tags=[{Key=e2e-run,Value=${run_id}}]" --launch-template-data "$(jq -nc \
+    --arg ami "$ami" --arg type "$INSTANCE_TYPE" --arg run "$run_id" \
+    '{ImageId: $ami, InstanceType: $type, MetadataOptions: {HttpTokens: "required"},
+      TagSpecifications: [{ResourceType: "instance", Tags: [{Key: "e2e-run", Value: $run}, {Key: "Name", Value: ("e2e-" + $run)}]}]}')" \
+  >/dev/null
+aws autoscaling create-auto-scaling-group --auto-scaling-group-name "e2e-${run_id}" \
+  --launch-template "LaunchTemplateName=e2e-${run_id},Version=\$Latest" \
+  --min-size 1 --max-size 1 --desired-capacity 1 --vpc-zone-identifier "$subnet_ids"
+asg_instance() {
+  aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "e2e-${run_id}" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId | [0]" --output text
+}
+asg_in_service() { [[ "$(asg_instance)" =~ ^i- ]]; }
+if poll "Auto Scaling instance InService" 600 15 asg_in_service; then
+  asg_alarm=e2e-asg-${run_id}
+  put_alarm "$asg_alarm" "$(asg_instance)"
+  assert "termination alarm ${asg_alarm} exists before scale-in" alarm_exists "$asg_alarm"
+  aws autoscaling update-auto-scaling-group --auto-scaling-group-name "e2e-${run_id}" --min-size 0 --desired-capacity 0
+  assert "termination alarm ${asg_alarm} is removed after the real termination event" \
+    poll "alarm ${asg_alarm} gone" "$TERMINATION_TIMEOUT" 15 alarm_gone "$asg_alarm"
+  assert_history_has_ok "$asg_alarm"
+else
+  fail "Auto Scaling instance reached InService within 600 s"
+fi
+
+# 3. Stopped instance
+log "step stopped"
+stopped_instance=$(aws ec2 run-instances --launch-template "LaunchTemplateName=e2e-${run_id},Version=\$Latest" \
+  --subnet-id "${subnets[0]}" --count 1 --query 'Instances[0].InstanceId' --output text)
+log "standalone instance ${stopped_instance}"
+aws ec2 wait instance-running --instance-ids "$stopped_instance"
+stopped_alarm=e2e-stopped-${run_id}
+put_alarm "$stopped_alarm" "$stopped_instance"
+aws ec2 stop-instances --instance-ids "$stopped_instance" >/dev/null
+aws ec2 wait instance-stopped --instance-ids "$stopped_instance"
+invoke_sweep
+assert "stopped instance's alarm ${stopped_alarm} survives the sweep" alarm_exists "$stopped_alarm"

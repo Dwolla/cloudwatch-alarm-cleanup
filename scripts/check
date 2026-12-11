@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# The canonical check for this repo: run it before every push and on every
+# commit of a branch (git rebase --exec scripts/check).
+#
+# Runs, in its own sbt session: formatting, every test, and the Lambda zip.
+#
+# Also runs the CDK stack's install, tests, and type check.
+#
+# Prints one line per step and the test summary lines. Full output goes to
+# $CHECK_LOG_DIR (default: target/check-logs), named per step.
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+log_dir=${CHECK_LOG_DIR:-$repo_root/target/check-logs}
+mkdir -p "$log_dir"
+
+step() {
+  local name=$1 dir=$2
+  shift 2
+  local log=$log_dir/$name.log
+  printf '== %s\n' "$name"
+  if (cd "$dir" && "$@") >"$log" 2>&1; then
+    grep -E 'Passed: Total|Tests: ' "$log" || true
+    if grep -q -E '^\[(warn|error)\]' "$log"; then
+      printf 'FAIL %s: sbt printed warnings; see %s\n' "$name" "$log"
+      grep -E '^\[(warn|error)\]' "$log" | head -20
+      return 1
+    fi
+  else
+    printf 'FAIL %s; last lines of %s:\n' "$name" "$log"
+    tail -30 "$log"
+    return 1
+  fi
+}
+
+step sbt-scala3 "$repo_root" sbt -batch scalafmtCheckAll test app/Universal/packageBin
+# The repo pins its Node version in .nvmrc (nvm finds it from cdk/); use it when nvm is
+# installed, otherwise trust the node on PATH (as CI images do).
+step cdk "$repo_root/cdk" bash -c '
+  nvm_sh=${NVM_DIR:-$HOME/.nvm}/nvm.sh
+  if [ -s "$nvm_sh" ]; then . "$nvm_sh" && nvm use >/dev/null; fi
+  node --version && npm ci && npm test && npx tsc --noEmit'
+printf 'OK: all checks passed (logs in %s)\n' "$log_dir"

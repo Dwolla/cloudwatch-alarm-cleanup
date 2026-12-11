@@ -1,23 +1,19 @@
 stages:
   build:
-    nodeLabel: nvm-sbt
+    nodeLabel: java25-sbt
     steps:
-      - |
-        set +x
-        . ${NVM_DIR}/nvm.sh --no-use
-        nvm install
-        set -x
-        export NODE_OPTIONS=--openssl-legacy-provider
-        sbt test
+      - sbt scalafmtCheckAll test app/Universal/packageBin
     filesToStash:
-      - '**'
+      - 'app/target/universal/**'
+      - 'cdk/**'
   deployProd:
-    nodeLabel: nvm-sbt-deployer
+    nodeLabel: nvm-deployer
     steps:
       - |
-        set +x
         . ${NVM_DIR}/nvm.sh --no-use
         nvm install
-        set -x
-        export NODE_OPTIONS=--openssl-legacy-provider
-        sbt deploy
+        cd cdk
+        npm ci
+        npm run build
+        npm test
+        npx cdk deploy -c deployment=production --require-approval never
